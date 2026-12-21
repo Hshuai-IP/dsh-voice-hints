@@ -1,0 +1,9 @@
+- insert:
+    - id: voice-hints
+      name: dsh-voice-hints
+      config:
+        enabled: true
+        completionMode: digest
+        summaryMaxChars: 36
+        maxDurationSeconds: 10
+        cacheEnabled: true

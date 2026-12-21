@@ -1,0 +1,52 @@
+{
+  "name": "dsh-voice-hints",
+  "version": "0.3.0",
+  "description": "在需要授权、需要选择、任务完成或出错时，用官方语音合成念一句简短提示；支持自定义开关、提示语、音色和本地语音缓存。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "README.md",
+    "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
+    "test/"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "os": [
+    "win32"
+  ],
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "tts",
+    "voice",
+    "notification",
+    "cache"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
+    }
+  }
+}

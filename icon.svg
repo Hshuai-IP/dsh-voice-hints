@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="DeepSeek Voice Cues">
+  <rect width="64" height="64" rx="14" fill="#eef4ff"/>
+  <path d="M14 27v10a3 3 0 0 0 3 3h7l10 8V16L24 24h-7a3 3 0 0 0-3 3Z" fill="#2f6bff"/>
+  <path d="M40 25c3 4 3 10 0 14M46 20c6 7 6 17 0 24" fill="none" stroke="#2f6bff" stroke-width="3.5" stroke-linecap="round"/>
+</svg>
