@@ -4,6 +4,6 @@
       config:
         enabled: true
         completionMode: digest
-        summaryMaxChars: 36
-        maxDurationSeconds: 10
+        summaryMaxChars: 48
+        maxDurationSeconds: 20
         cacheEnabled: true

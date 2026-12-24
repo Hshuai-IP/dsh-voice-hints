@@ -1,7 +1,7 @@
 {
   "name": "dsh-voice-hints",
-  "version": "0.3.0",
-  "description": "在需要授权、需要选择、任务完成或出错时，用官方语音合成念一句简短提示；支持自定义开关、提示语、音色和本地语音缓存。",
+  "version": "0.4.0",
+  "description": "在需要授权、需要选择、任务完成或出错时，用官方语音合成念一句简短提示；任务完成时由模型生成完整摘要并弹出桌面通知，支持自定义开关、提示语、音色、音量和本地固定提示语缓存。",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -37,6 +37,14 @@
     "cache"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Hshuai-IP/dsh-voice-hints.git"
+  },
+  "homepage": "https://github.com/Hshuai-IP/dsh-voice-hints#readme",
+  "bugs": {
+    "url": "https://github.com/Hshuai-IP/dsh-voice-hints/issues"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

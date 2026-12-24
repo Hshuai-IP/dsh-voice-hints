@@ -3,10 +3,11 @@
  *
  * Companion to the official read-aloud bundle. It watches the durable session
  * log and the approval/question waterfalls, synthesizes a very short cue with
- * the official `textToSpeech` registry, caches the PCM locally, and plays it
+ * the official `textToSpeech` registry, caches fixed cues locally, and plays it
  * on the local Windows audio device.
  *
- * No model calls, no session writes, and no use of third-party TTS services.
+ * Completion summaries may use a small auxiliary model call on the current
+ * session route. It never writes to the session log or uses third-party TTS.
  */
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -16,7 +17,7 @@ import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 export const name = 'dsh-voice-hints'
-export const inject = ['textToSpeech', 'webServer']
+export const inject = ['textToSpeech', 'webServer', 'llm']
 
 export const TEXT_MAX_CHARS = 120
 export const CACHE_LIMIT_BYTES = 16 * 1024 * 1024
@@ -28,10 +29,11 @@ export const DEFAULTS = Object.freeze({
   announceApproval: true,
   announceQuestion: true,
   announceCompletion: true,
+  notifyCompletion: true,
   announceError: true,
   completionMode: 'digest',
-  summaryMaxChars: 36,
-  maxDurationSeconds: 10,
+  summaryMaxChars: 48,
+  maxDurationSeconds: 20,
   volume: 0.8,
   delayMs: 600,
   voice: '',
@@ -47,6 +49,7 @@ const BOOLEAN_KEYS = [
   'announceApproval',
   'announceQuestion',
   'announceCompletion',
+  'notifyCompletion',
   'announceError',
   'cacheEnabled',
 ]
@@ -206,6 +209,7 @@ export function normalizeConfig(raw) {
     announceApproval: pickBoolean(c.announceApproval, DEFAULTS.announceApproval),
     announceQuestion: pickBoolean(c.announceQuestion, DEFAULTS.announceQuestion),
     announceCompletion: pickBoolean(c.announceCompletion, DEFAULTS.announceCompletion),
+    notifyCompletion: pickBoolean(c.notifyCompletion, DEFAULTS.notifyCompletion),
     announceError: pickBoolean(c.announceError, DEFAULTS.announceError),
     completionMode,
     summaryMaxChars: Math.round(pickNumber(c.summaryMaxChars, DEFAULTS.summaryMaxChars, 8, 200)),
@@ -313,6 +317,41 @@ function truncateSpoken(text, maxChars) {
   return `${cut.replace(/[，、,；;:：\s]+$/, '')}…`
 }
 
+/** Remove formatting and wrapper words from a model-written summary. */
+export function cleanSpokenSummary(text) {
+  if (typeof text !== 'string') return ''
+  let summary = plainText(text)
+  summary = summary.replace(/^["“”'‘’]+|["“”'‘’]+$/g, '').trim()
+  summary = summary.replace(/^(?:语音摘要|摘要|总结|概括|结论|答)\s*[:：]\s*/, '')
+  summary = summary.replace(/^["“”'‘’]+|["“”'‘’]+$/g, '').trim()
+  return summary
+}
+
+/**
+ * Fit a summary into maxChars without cutting a sentence in half. Returns an
+ * empty string when even the first sentence is too long.
+ */
+export function fitSpokenSummary(text, maxChars) {
+  const clean = cleanSpokenSummary(text)
+  if (!clean) return ''
+  if (clean.length <= maxChars) return clean
+  const sentences = clean.match(/[^。！？!?；;]+[。！？!?；;]?/g) ?? []
+  let out = ''
+  for (const sentence of sentences) {
+    if ((out + sentence).length > maxChars) break
+    out += sentence
+  }
+  return out.trim()
+}
+
+/** Turn a complete summary into the sentence read by the completion cue. */
+export function buildSpokenSummaryCue(summary) {
+  if (typeof summary !== 'string' || !summary.trim()) return ''
+  const clean = summary.trim()
+  const lead = /[?？]\s*$/.test(clean) ? '请看一下：' : '完成了：'
+  return `${lead}${clean}`
+}
+
 /**
  * Read the dedicated `【语音摘要】` line written by the assistant at the end
  * of a final reply. This is the genuine short summary for completion cues.
@@ -348,22 +387,25 @@ export function summarizeReply(text, maxChars = 36) {
 }
 
 /**
- * Build the completion cue. `digest` reads the assistant's `【语音摘要】` line
- * and falls back to the first sentence; `first` always uses the old first
- * sentence behavior; `fixed` and `off` are explicit.
+ * Build a synchronous completion cue. `digest` uses the assistant's
+ * `【语音摘要】` line when it fits, otherwise the fixed completion sentence;
+ * the host's model-generated summary is added asynchronously by `apply`.
+ * `first` keeps the old first-sentence behavior; `fixed` and `off` are explicit.
  */
 export function completionCue(text, config) {
   if (config.completionMode === 'fixed') return config.completionText
   if (config.completionMode === 'off') return ''
-  let summary = ''
   if (config.completionMode === 'digest') {
     const digest = extractVoiceSummary(text)
-    if (digest) summary = truncateSpoken(digest, config.summaryMaxChars)
+    if (digest) {
+      const summary = fitSpokenSummary(digest, config.summaryMaxChars)
+      if (summary) return buildSpokenSummaryCue(summary)
+    }
+    return config.completionText
   }
-  if (!summary) summary = summarizeReply(text, config.summaryMaxChars)
+  const summary = summarizeReply(text, config.summaryMaxChars)
   if (!summary) return config.completionText
-  const lead = /[?？]\s*$/.test(summary) ? '请看一下：' : '完成了：'
-  return `${lead}${summary}`
+  return buildSpokenSummaryCue(summary)
 }
 
 /** Stable cache key: exact spoken text + resolved voice + provider + sample rate. */
@@ -503,7 +545,7 @@ function isSubagentSession(session) {
 /**
  * @param {import('@deepseek-ai/cordis').Context} ctx
  * @param {Partial<typeof DEFAULTS>} [rawConfig]
- * @param {{ playWav?: (file: string) => Promise<void> }} [runtime] test seam
+ * @param {{ playWav?: (file: string) => Promise<void>, notify?: (title: string, body: string) => void | Promise<void> }} [runtime] test seam
  */
 export function apply(ctx, rawConfig = {}, runtime = {}) {
   const log = ctx.logger('voice-hints')
@@ -531,13 +573,17 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
 
   let disposed = false
   let activeChild = null
+  let activeNotifyChild = null
   let queueDepth = 0
   let queue = Promise.resolve()
   let saveChain = Promise.resolve()
   const lifetime = new AbortController()
   /** Last final assistant text per session; bounded to avoid unbounded growth. */
   const lastReply = new Map()
+  const lastRoute = new Map()
+  const completionJobs = new Map()
   const MAX_REPLIES = 200
+  const MAX_ROUTES = 200
 
   function updateConfig(patch) {
     const run = saveChain.then(async () => {
@@ -558,6 +604,134 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
       const oldest = lastReply.keys().next().value
       lastReply.delete(oldest)
     }
+  }
+
+  function rememberRoute(sessionId, route) {
+    if (!route || !route.provider || !route.model) return
+    if (lastRoute.has(sessionId)) lastRoute.delete(sessionId)
+    lastRoute.set(sessionId, route)
+    while (lastRoute.size > MAX_ROUTES) {
+      const oldest = lastRoute.keys().next().value
+      lastRoute.delete(oldest)
+    }
+  }
+
+  function notifyCompletion(summary) {
+    if (!config.notifyCompletion || !summary || disposed) return
+    const title = /[?？]\s*$/.test(summary) ? 'DSH 任务等待确认' : 'DSH 任务完成'
+    if (typeof runtime.notify === 'function') {
+      try {
+        const result = runtime.notify(title, summary)
+        if (result && typeof result.catch === 'function') result.catch(() => {})
+      } catch (error) {
+        log.warn(`desktop notification failed: ${error?.message ?? error}`)
+      }
+      return
+    }
+    if (process.platform !== 'win32') return
+    try {
+      if (activeNotifyChild) activeNotifyChild.kill()
+      const script = [
+        "$ErrorActionPreference='SilentlyContinue'",
+        'Add-Type -AssemblyName System.Windows.Forms',
+        'Add-Type -AssemblyName System.Drawing',
+        '$notify=New-Object System.Windows.Forms.NotifyIcon',
+        '$notify.Icon=[System.Drawing.SystemIcons]::Information',
+        '$notify.Visible=$true',
+        '$notify.BalloonTipTitle=$env:VOICE_HINTS_TITLE',
+        '$notify.BalloonTipText=$env:VOICE_HINTS_BODY',
+        '$notify.ShowBalloonTip(6000)',
+        'Start-Sleep -Seconds 7',
+        '$notify.Visible=$false',
+        '$notify.Dispose()',
+      ].join('; ')
+      const encoded = Buffer.from(script, 'utf16le').toString('base64')
+      const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded], {
+        windowsHide: true,
+        stdio: 'ignore',
+        env: { ...process.env, VOICE_HINTS_TITLE: title, VOICE_HINTS_BODY: summary },
+      })
+      activeNotifyChild = child
+      child.once('error', (error) => {
+        if (activeNotifyChild === child) activeNotifyChild = null
+        log.warn(`desktop notification failed: ${error?.message ?? error}`)
+      })
+      child.once('exit', () => {
+        if (activeNotifyChild === child) activeNotifyChild = null
+      })
+    } catch (error) {
+      log.warn(`desktop notification failed: ${error?.message ?? error}`)
+    }
+  }
+
+  async function requestModelSummary(source, route, maxChars, signal, previous = '') {
+    const call = await ctx.llm.prepareCall(
+      { provider: route.provider, model: route.model, maxTokens: 320 },
+      signal,
+      (controls, model) => {
+        const effort = Array.isArray(model?.reasoning?.efforts) ? model.reasoning.efforts[0] : undefined
+        const id = typeof effort === 'string' ? effort : effort?.id
+        return id ? { ...controls, reasoningEffort: id } : controls
+      },
+    )
+    const instructions = [
+      '你是语音播报摘要助手。请把用户最终看到的回复压缩成一句适合语音播报的中文摘要。',
+      `要求：只输出摘要正文，不要任何前缀、引号、Markdown、代码或“摘要：”；必须是一句或两句完整的自然口语，绝不能使用省略号截断；严格不超过 ${maxChars} 个汉字；优先保留最终结论、完成结果和下一步；如果回复是在提问或请求确认，保留这个问题；不要编造回复中没有的事实。`,
+      previous ? `上一版摘要过长，请把它压缩到 ${maxChars} 个汉字以内，保留完整句子：${previous}` : '',
+    ].filter(Boolean).join('\n')
+    const messages = [{ role: 'user', content: [{ type: 'text', text: source.slice(0, 8000) }] }]
+    let text = ''
+    for await (const chunk of call.stream({ ...call.config, system: instructions, messages, signal })) {
+      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+      if (chunk.type === 'finish' && chunk.reason?.kind !== 'stop') {
+        throw new Error(`summary model finished with ${chunk.reason?.kind ?? 'unknown'}`)
+      }
+    }
+    return text
+  }
+
+  async function summarizeWithModel(source, route, maxChars, signal) {
+    const first = cleanSpokenSummary(await requestModelSummary(source, route, maxChars, signal))
+    if (!first) throw new Error('summary model returned no text')
+    if (first.length <= maxChars) return first
+    const second = cleanSpokenSummary(await requestModelSummary(source, route, maxChars, signal, first))
+    return second || first
+  }
+
+  async function announceCompletion(sessionId, source, route) {
+    const previous = completionJobs.get(sessionId)
+    if (previous) previous.abort()
+    const controller = new AbortController()
+    completionJobs.set(sessionId, controller)
+    const abort = () => controller.abort()
+    lifetime.signal.addEventListener('abort', abort, { once: true })
+    let summary = ''
+    try {
+      if (source && route && ctx.llm && typeof ctx.llm.prepareCall === 'function') {
+        summary = await summarizeWithModel(source, route, config.summaryMaxChars, controller.signal)
+      }
+    } catch (error) {
+      if (!disposed && !controller.signal.aborted) {
+        log.warn(`completion summary failed; using fallback: ${error?.message ?? error}`)
+      }
+    } finally {
+      lifetime.signal.removeEventListener('abort', abort)
+      if (completionJobs.get(sessionId) === controller) completionJobs.delete(sessionId)
+    }
+    if (disposed || controller.signal.aborted) return
+    if (!config.enabled || !config.announceCompletion || config.completionMode === 'off') return
+    if (summary) {
+      const complete = cleanSpokenSummary(summary)
+      if (complete) {
+        notifyCompletion(complete)
+        enqueue(buildSpokenSummaryCue(complete), 'completion', { keepWhole: true })
+        return
+      }
+    }
+    const cue = completionCue(source, config)
+    if (!cue) return
+    notifyCompletion(cue.replace(/^(?:完成了|请看一下)：/, ''))
+    enqueue(cue, 'completion', { keepWhole: true, cache: cue === config.completionText })
   }
 
   function playWav(file) {
@@ -582,7 +756,7 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
     })
   }
 
-  async function speak(text, level = config.volume) {
+  async function speak(text, level = config.volume, options = {}) {
     if (disposed) return { played: false, cached: false }
     const clean = text.replace(/\s+/g, ' ').trim()
     if (!clean) return { played: false, cached: false }
@@ -603,7 +777,8 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
     const key = cacheKey(spec, clean)
     let cached = false
     let pcm
-    if (config.cacheEnabled) {
+    const useCache = options.cache === true && config.cacheEnabled
+    if (useCache) {
       pcm = await readCachedPcm(cacheDir, key)
       if (pcm) cached = true
     }
@@ -630,7 +805,7 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
         log.warn('speech provider returned no audio; cue skipped')
         return { played: false, cached: false }
       }
-      if (config.cacheEnabled) {
+      if (useCache) {
         try {
           await writeCachedPcm(cacheDir, key, pcm)
         } catch (error) {
@@ -641,7 +816,9 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
 
     const sampleRate = spec.provider.info.audio.sampleRate
     const maxBytes = Math.floor(sampleRate * 2 * config.maxDurationSeconds)
-    const clipped = pcm.length > maxBytes ? pcm.subarray(0, maxBytes) : pcm
+    // AI summaries are allowed to run longer than maxDurationSeconds: the
+    // setting caps ordinary cues, but a summary must never be cut mid-sentence.
+    const clipped = options.keepWhole || pcm.length <= maxBytes ? pcm : pcm.subarray(0, maxBytes)
     const levelled = scalePcm16(clipped, clampVolume(level))
     const file = join(tmpdir(), `dsh-voice-hints-${process.pid}-${Date.now()}-${randomUUID()}.wav`)
     await writeFile(file, pcmToWav(levelled, sampleRate))
@@ -654,7 +831,7 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
     return { played: !disposed, cached, text: clean }
   }
 
-  function schedule(text, reason, level) {
+  function schedule(text, reason, level, options = {}) {
     if (disposed) return Promise.resolve({ played: false, cached: false })
     const clean = typeof text === 'string' ? text.replace(/\s+/g, ' ').trim() : ''
     if (!clean) return Promise.resolve({ played: false, cached: false })
@@ -664,7 +841,7 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
     }
     queueDepth += 1
     const task = queue
-      .then(() => speak(clean, level))
+      .then(() => speak(clean, level, options))
       .catch((error) => {
         if (!disposed) log.warn(`voice cue failed (${reason}): ${error?.message ?? error}`)
         return { played: false, cached: false }
@@ -676,9 +853,9 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
     return task
   }
 
-  function enqueue(text, reason) {
+  function enqueue(text, reason, options = {}) {
     if (!config.enabled || disposed) return
-    void schedule(text, reason)
+    void schedule(text, reason, undefined, options)
   }
 
   async function statePayload() {
@@ -706,8 +883,24 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
   }
 
   ctx.on('session/event', (session, event) => {
+    if (disposed) return
+    if (event.type === 'request/header') {
+      const route = event.data?.header?.config
+      if (route?.provider && route?.model) rememberRoute(session.id, { provider: route.provider, model: route.model })
+      return
+    }
+    if (event.type === 'request/context') {
+      const route = event.data
+      if (route?.provider && route?.model) rememberRoute(session.id, { provider: route.provider, model: route.model })
+      return
+    }
     if (!config.enabled || disposed) return
     if (event.type === 'turn/start') {
+      const pending = completionJobs.get(session.id)
+      if (pending) {
+        pending.abort()
+        completionJobs.delete(session.id)
+      }
       lastReply.delete(session.id)
       return
     }
@@ -722,10 +915,17 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
     const reason = event.data?.reason?.kind
     if (reason === 'completed') {
       if (!config.announceCompletion || config.completionMode === 'off') return
-      const cue = completionCue(lastReply.get(session.id) ?? '', config)
-      if (cue) enqueue(cue, 'completion')
+      const source = lastReply.get(session.id) ?? ''
+      if (config.completionMode === 'digest') {
+        void announceCompletion(session.id, source, lastRoute.get(session.id))
+        return
+      }
+      const cue = completionCue(source, config)
+      if (!cue) return
+      notifyCompletion(cue.replace(/^(?:完成了|请看一下)：/, ''))
+      enqueue(cue, 'completion', { cache: cue === config.completionText })
     } else if (reason === 'error') {
-      if (config.announceError) enqueue(config.errorText, 'error')
+      if (config.announceError) enqueue(config.errorText, 'error', { cache: true })
     }
   }, { prepend: true, global: true })
 
@@ -738,7 +938,7 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
     const timer = setTimeout(() => {
       if (!spoken && !disposed) {
         spoken = true
-        enqueue(config.approvalText, 'approval')
+        enqueue(config.approvalText, 'approval', { cache: true })
       }
     }, config.delayMs)
     try {
@@ -754,7 +954,7 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
     const timer = setTimeout(() => {
       if (!spoken && !disposed) {
         spoken = true
-        enqueue(config.questionText, 'question')
+        enqueue(config.questionText, 'question', { cache: true })
       }
     }, config.delayMs)
     try {
@@ -802,7 +1002,8 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
         const body = await readJsonBody(req)
         const level = body && body.volume !== undefined ? parseVolume(body) : config.volume
         let cue = previewCue(level)
-        if (body && body.text !== undefined) {
+        const customText = Boolean(body && body.text !== undefined)
+        if (customText) {
           if (typeof body.text !== 'string') throw httpError(400, 'text must be a string')
           const clean = body.text.replace(/\s+/g, ' ').trim()
           if (!clean) throw httpError(400, 'text must not be empty')
@@ -812,7 +1013,7 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
           cue = clean
         }
         if (body && body.volume !== undefined) await updateConfig({ volume: level })
-        const result = await schedule(cue, 'preview', level)
+        const result = await schedule(cue, 'preview', level, { cache: !customText })
         if (!result.played) {
           return sendJson(res, 503, {
             ok: false,
@@ -852,11 +1053,20 @@ export function apply(ctx, rawConfig = {}, runtime = {}) {
   ctx.effect(() => () => {
     disposed = true
     lifetime.abort(new Error('voice cues plugin disposed'))
+    for (const job of completionJobs.values()) job.abort()
+    completionJobs.clear()
     if (activeChild) {
       try {
         activeChild.kill()
       } catch {
         // The child may already have exited.
+      }
+    }
+    if (activeNotifyChild) {
+      try {
+        activeNotifyChild.kill()
+      } catch {
+        // The notification process may already have exited.
       }
     }
   })

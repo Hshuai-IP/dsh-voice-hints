@@ -20,6 +20,7 @@ window.__ModuleLoader__.load({
       { key: 'announceApproval', label: '需要授权时提醒' },
       { key: 'announceQuestion', label: '需要选择时提醒' },
       { key: 'announceCompletion', label: '任务完成时提醒' },
+      { key: 'notifyCompletion', label: '任务完成时显示桌面通知' },
       { key: 'announceError', label: '任务出错时提醒' },
     ];
 
@@ -66,7 +67,7 @@ window.__ModuleLoader__.load({
         min: 1,
         max: 30,
         step: 1,
-        hint: '1–30 秒，超过会截断音频',
+        hint: '普通提示 1–30 秒；AI 摘要始终完整播放，不截断',
       },
       {
         key: 'delayMs',
@@ -746,7 +747,7 @@ window.__ModuleLoader__.load({
               'aria-label': '完成播报方式',
               style: Object.assign({}, inputStyle, { cursor: 'pointer' }),
             },
-            h('option', { value: 'digest' }, '朗读【语音摘要】行（推荐）'),
+            h('option', { value: 'digest' }, '朗读 AI 总结（推荐）'),
             h('option', { value: 'first' }, '朗读最终回复第一句（截取）'),
             h('option', { value: 'fixed' }, '只念固定完成句'),
             h('option', { value: 'off' }, '不播报完成'),
@@ -754,7 +755,7 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { style: noteStyle },
-            '“【语音摘要】”由助手在最终回复末尾单独写一行；没有这一行时回退到第一句。选“第一句”时只截取最终回复开头，不做总结。',
+            '“AI 总结”会在任务完成时调用当前会话的模型，把最终回复压缩成一句完整、适合朗读的摘要；摘要超过字数限制时会重新压缩，不会用省略号截断。模型不可用或失败时，只念固定完成句。',
           ),
           h('label', { style: { fontSize: '12px', color: secondary, marginTop: '4px' } }, '音色'),
           h(
@@ -800,7 +801,7 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { style: noteStyle },
-            '第一次合成后把 PCM 音频保存到本机；相同文字、音色和语音服务再次使用时直接播放，不再调用官方语音合成。缓存不保存文字，音量变化不会让缓存失效。',
+            '只缓存固定提示语和音量试听；相同文字、音色和语音服务再次使用时直接播放，不再调用官方语音合成。AI 摘要等动态内容不缓存。缓存不保存文字，音量变化不会让缓存失效。',
           ),
           h(Toggle, {
             label: '启用本地语音缓存',

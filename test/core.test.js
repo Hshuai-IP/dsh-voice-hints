@@ -7,14 +7,17 @@ import test from 'node:test'
 import {
   apply,
   assistantText,
+  buildSpokenSummaryCue,
   cacheKey,
   cacheStats,
   chinesePercent,
   clampVolume,
   clearCache,
+  cleanSpokenSummary,
   completionCue,
   DEFAULTS,
   extractVoiceSummary,
+  fitSpokenSummary,
   hasToolCall,
   isLoopbackRequest,
   normalizeConfig,
@@ -157,6 +160,9 @@ test('normalizeConfig fills defaults, clamps numbers, migrates legacy modes and 
   const config = normalizeConfig({ summaryMaxChars: 1, maxDurationSeconds: 99, delayMs: -4, volume: 3, completionMode: 'weird' })
   assert.equal(config.enabled, true)
   assert.equal(config.cacheEnabled, true)
+  assert.equal(config.notifyCompletion, true)
+  assert.equal(DEFAULTS.summaryMaxChars, 48)
+  assert.equal(DEFAULTS.maxDurationSeconds, 20)
   assert.equal(config.summaryMaxChars, 8)
   assert.equal(config.maxDurationSeconds, 30)
   assert.equal(config.delayMs, 0)
@@ -177,6 +183,7 @@ test('parseSettingsPatch validates booleans, texts, voices, modes and numbers', 
   const patch = parseSettingsPatch({
     enabled: false,
     announceCompletion: false,
+    notifyCompletion: true,
     completionMode: 'fixed',
     approvalText: '  请授权  ',
     voice: 'tide',
@@ -190,6 +197,7 @@ test('parseSettingsPatch validates booleans, texts, voices, modes and numbers', 
   assert.deepEqual(patch, {
     enabled: false,
     announceCompletion: false,
+    notifyCompletion: true,
     cacheEnabled: false,
     completionMode: 'fixed',
     approvalText: '请授权',
@@ -260,7 +268,7 @@ test('extractVoiceSummary reads a dedicated summary line and completionCue suppo
     completionCue('很多解释。\n【语音摘要】已经改好，12 项测试通过。', digest),
     '完成了：已经改好，12 项测试通过。',
   )
-  assert.equal(completionCue('已经完成了。后面还有。', digest), '完成了：已经完成了。')
+  assert.equal(completionCue('已经完成了。后面还有。', digest), DEFAULTS.completionText)
   assert.equal(completionCue('', digest), '任务完成了。')
   assert.equal(completionCue('任务已经完成。', normalizeConfig({ completionMode: 'fixed' })), '任务完成了。')
   assert.equal(completionCue('任务已经完成。', normalizeConfig({ completionMode: 'off' })), '')
@@ -272,9 +280,16 @@ test('extractVoiceSummary reads a dedicated summary line and completionCue suppo
     completionCue('需要你确认一下？', normalizeConfig({ completionMode: 'first' })),
     '请看一下：需要你确认一下？',
   )
-  const truncated = completionCue('【语音摘要】' + '很长的摘要'.repeat(30), normalizeConfig({ summaryMaxChars: 12 }))
-  assert.ok(truncated.length <= '完成了：'.length + 13)
-  assert.ok(truncated.endsWith('…'))
+  const tooLong = completionCue('【语音摘要】' + '很长的摘要'.repeat(30), normalizeConfig({ summaryMaxChars: 12 }))
+  assert.equal(tooLong, DEFAULTS.completionText)
+})
+
+test('fitSpokenSummary keeps complete sentences and never uses an ellipsis', () => {
+  assert.equal(fitSpokenSummary('第一句完成了。第二句也完成了。', 12), '第一句完成了。')
+  assert.equal(fitSpokenSummary('这是一句非常非常长的摘要。', 8), '')
+  assert.equal(fitSpokenSummary('摘要：已经修好。', 20), '已经修好。')
+  assert.equal(cleanSpokenSummary('  “摘要：已经修好。”  '), '已经修好。')
+  assert.equal(buildSpokenSummaryCue('需要你确认吗？'), '请看一下：需要你确认吗？')
 })
 
 test('pcmToWav, scalePcm16 and volume helpers behave as expected', () => {
@@ -512,31 +527,31 @@ test('preview route synthesizes, caches, reuses, respects voice/volume/cache set
       assert.equal(custom.json.cached, false)
       assert.equal(custom.json.previewText, '请授权')
       assert.equal(speech.state.calls, 3)
-      assert.equal(custom.json.cache.entries, 3)
+      assert.equal(custom.json.cache.entries, 2)
 
       const customAgain = await callRoute(route, 'POST', { volume: 0.25, text: '请授权' })
-      assert.equal(customAgain.json.cached, true)
-      assert.equal(speech.state.calls, 3)
+      assert.equal(customAgain.json.cached, false)
+      assert.equal(speech.state.calls, 4, 'arbitrary preview text is dynamic and must not be cached')
 
       const voiceChanged = await callRoute(harness.routes.get('/voice-hints/settings'), 'POST', { voice: 'tide' })
       assert.equal(voiceChanged.status, 200)
       const customTide = await callRoute(route, 'POST', { volume: 0.25, text: '请授权' })
       assert.equal(customTide.json.cached, false)
-      assert.equal(speech.state.calls, 4)
+      assert.equal(speech.state.calls, 5)
       assert.equal(speech.state.voices.at(-1), 'tide')
-      assert.equal(customTide.json.cache.entries, 4)
+      assert.equal(customTide.json.cache.entries, 2)
 
       const cacheOff = await callRoute(harness.routes.get('/voice-hints/settings'), 'POST', { cacheEnabled: false })
       assert.equal(cacheOff.status, 200)
       assert.equal(cacheOff.json.cache.enabled, false)
-      assert.equal(cacheOff.json.cache.entries, 4)
+      assert.equal(cacheOff.json.cache.entries, 2)
       const noCache = await callRoute(route, 'POST', { volume: 0.25, text: '新的提示' })
       assert.equal(noCache.json.cached, false)
-      assert.equal(speech.state.calls, 5)
-      assert.equal(noCache.json.cache.entries, 4)
+      assert.equal(speech.state.calls, 6)
+      assert.equal(noCache.json.cache.entries, 2)
       const noCacheAgain = await callRoute(route, 'POST', { volume: 0.25, text: '新的提示' })
       assert.equal(noCacheAgain.json.cached, false)
-      assert.equal(speech.state.calls, 6)
+      assert.equal(speech.state.calls, 7)
 
       const empty = await callRoute(route, 'POST', { text: '   ' })
       assert.equal(empty.status, 400)
@@ -565,7 +580,7 @@ test('completion event reads the 【语音摘要】 line and subagent or error e
     const player = createPlayer()
     const harness = createPluginHarness(speech.tts)
     try {
-      apply(harness.ctx, { delayMs: 0 }, { playWav: player.playWav })
+      apply(harness.ctx, { delayMs: 0 }, { playWav: player.playWav, notify: () => {} })
       const onEvent = harness.listeners.get('session/event')[0]
       const main = { id: 'main', header: { origin: 'main' } }
       onEvent(main, { type: 'turn/start' })
@@ -596,6 +611,214 @@ test('completion event reads the 【语音摘要】 line and subagent or error e
   })
 })
 
+test('digest completion asks the session model for a complete summary and shows a notification', async () => {
+  await withTempProfile(async () => {
+    const speech = createFakeSpeech()
+    const player = createPlayer()
+    const harness = createPluginHarness(speech.tts)
+    const notifications = []
+    const requests = []
+    const replies = [
+      '摘要：已经修好语音提示插件，所有测试全部通过，你可以打开设置页试听新的音量提示了，如果还有问题可以随时继续调整。',
+      '已经修好语音提示插件，测试全部通过。',
+    ]
+    harness.ctx.llm = {
+      prepareCall: async (config, signal, configure) => {
+        const model = { reasoning: { efforts: [{ id: 'low' }] } }
+        const controls = configure ? configure({ maxTokens: config.maxTokens }, model) : {}
+        const resolved = { ...config, ...controls }
+        return {
+          config: resolved,
+          stream: (options) => {
+            requests.push({ config: resolved, options })
+            return (async function* () {
+              yield { type: 'text-delta', index: 0, text: replies.shift() ?? '已经修好语音提示插件，测试全部通过。' }
+              yield { type: 'finish', reason: { kind: 'stop' } }
+            })()
+          },
+        }
+      },
+    }
+    try {
+      apply(harness.ctx, { delayMs: 0 }, { playWav: player.playWav, notify: (title, body) => notifications.push({ title, body }) })
+      const onEvent = harness.listeners.get('session/event')[0]
+      const main = { id: 'main', header: { origin: 'main' } }
+      onEvent(main, { type: 'request/header', data: { header: { config: { provider: 'test-provider', model: 'test-model' } } } })
+      onEvent(main, { type: 'turn/start' })
+      onEvent(main, {
+        type: 'assistant/message',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: '很长的过程说明。' + '中间内容。'.repeat(40) + '最终结论：插件已经修好，所有测试通过。' }] } },
+      })
+      onEvent(main, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      await waitFor(() => speech.state.calls === 1)
+      assert.equal(speech.state.texts[0], '完成了：已经修好语音提示插件，测试全部通过。')
+      assert.equal(notifications.length, 1)
+      assert.equal(notifications[0].body, '已经修好语音提示插件，测试全部通过。')
+      assert.match(notifications[0].title, /任务完成/)
+      assert.equal(requests.length, 2)
+      assert.equal(requests[0].config.provider, 'test-provider')
+      assert.equal(requests[0].config.model, 'test-model')
+      assert.equal(requests[0].config.reasoningEffort, 'low')
+      assert.match(requests[0].options.system, /严格不超过 48 个汉字/)
+      assert.match(requests[1].options.system, /上一版摘要过长/)
+      assert.ok(requests[0].options.messages[0].content[0].text.includes('最终结论'))
+    } finally {
+      for (const cleanup of harness.cleanups) cleanup()
+    }
+  })
+})
+
+test('digest completion plays the whole AI summary even when it exceeds maxDurationSeconds', async () => {
+  await withTempProfile(async () => {
+    // 96,000 bytes = 2 seconds of 24 kHz, 16-bit mono PCM.
+    const speech = createFakeSpeech({ audioBytes: 96000 })
+    const player = createPlayer()
+    const harness = createPluginHarness(speech.tts)
+    harness.ctx.llm = {
+      prepareCall: async (config) => ({
+        config,
+        stream: () => (async function* () {
+          yield { type: 'text-delta', index: 0, text: '已经修好语音提示插件，所有测试全部通过。' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+      }),
+    }
+    try {
+      apply(harness.ctx, { delayMs: 0, maxDurationSeconds: 1, summaryMaxChars: 48 }, { playWav: player.playWav, notify: () => {} })
+      const onEvent = harness.listeners.get('session/event')[0]
+      const main = { id: 'main', header: { origin: 'main' } }
+      onEvent(main, { type: 'request/header', data: { header: { config: { provider: 'test-provider', model: 'test-model' } } } })
+      onEvent(main, { type: 'turn/start' })
+      onEvent(main, {
+        type: 'assistant/message',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: '最终结论：插件已经修好，所有测试通过。' }] } },
+      })
+      onEvent(main, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      await waitFor(() => player.played.length === 1)
+      assert.equal(speech.state.texts[0], '完成了：已经修好语音提示插件，所有测试全部通过。')
+      assert.equal(player.played[0].size, 96044, 'AI summary audio must not be clipped at maxDurationSeconds=1')
+    } finally {
+      for (const cleanup of harness.cleanups) cleanup()
+    }
+  })
+})
+
+test('digest completion never caches a dynamic AI summary', async () => {
+  await withTempProfile(async (dir) => {
+    const speech = createFakeSpeech()
+    const player = createPlayer()
+    const harness = createPluginHarness(speech.tts)
+    harness.ctx.llm = {
+      prepareCall: async (config) => ({
+        config,
+        stream: () => (async function* () {
+          yield { type: 'text-delta', index: 0, text: '已经修好语音提示插件，所有测试全部通过。' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+      }),
+    }
+    try {
+      apply(harness.ctx, { delayMs: 0, cacheEnabled: true }, {
+        playWav: player.playWav,
+        notify: () => {},
+      })
+      const onEvent = harness.listeners.get('session/event')[0]
+      const main = { id: 'main', header: { origin: 'main' } }
+      const finish = () => {
+        onEvent(main, { type: 'turn/start' })
+        onEvent(main, {
+          type: 'assistant/message',
+          data: { message: { role: 'assistant', content: [{ type: 'text', text: '最终结论：插件已经修好。' }] } },
+        })
+        onEvent(main, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      }
+      onEvent(main, { type: 'request/header', data: { header: { config: { provider: 'test-provider', model: 'test-model' } } } })
+      finish()
+      await waitFor(() => player.played.length === 1)
+      assert.equal(speech.state.calls, 1)
+      assert.equal((await cacheStats(join(dir, 'voice-hints-cache'))).entries, 0)
+
+      finish()
+      await waitFor(() => player.played.length === 2)
+      assert.equal(speech.state.calls, 2, 'the dynamic summary must be synthesized again, not read from cache')
+      assert.equal((await cacheStats(join(dir, 'voice-hints-cache'))).entries, 0)
+    } finally {
+      for (const cleanup of harness.cleanups) cleanup()
+    }
+  })
+})
+
+test('digest completion never truncates an AI summary that exceeds summaryMaxChars', async () => {
+  await withTempProfile(async () => {
+    const speech = createFakeSpeech()
+    const player = createPlayer()
+    const harness = createPluginHarness(speech.tts)
+    const notifications = []
+    const longSummary = '已经修好语音提示插件，并且全部测试都通过了，请打开设置页面试听新的音量提示，看看还有没有问题，如果还有问题可以继续调整。'
+    assert.ok(longSummary.length > DEFAULTS.summaryMaxChars)
+    harness.ctx.llm = {
+      prepareCall: async (config) => ({
+        config,
+        stream: () => (async function* () {
+          yield { type: 'text-delta', index: 0, text: longSummary }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+      }),
+    }
+    try {
+      apply(harness.ctx, { delayMs: 0, summaryMaxChars: DEFAULTS.summaryMaxChars }, {
+        playWav: player.playWav,
+        notify: (title, body) => notifications.push({ title, body }),
+      })
+      const onEvent = harness.listeners.get('session/event')[0]
+      const main = { id: 'main', header: { origin: 'main' } }
+      onEvent(main, { type: 'request/header', data: { header: { config: { provider: 'test-provider', model: 'test-model' } } } })
+      onEvent(main, { type: 'turn/start' })
+      onEvent(main, {
+        type: 'assistant/message',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: '最终结论：插件已经修好。' }] } },
+      })
+      onEvent(main, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      await waitFor(() => player.played.length === 1)
+      assert.equal(speech.state.texts[0], `完成了：${longSummary}`)
+      assert.equal(notifications[0].body, longSummary)
+    } finally {
+      for (const cleanup of harness.cleanups) cleanup()
+    }
+  })
+})
+
+test('digest completion falls back to the fixed sentence when the summary model fails', async () => {
+  await withTempProfile(async () => {
+    const speech = createFakeSpeech()
+    const player = createPlayer()
+    const harness = createPluginHarness(speech.tts)
+    const notifications = []
+    harness.ctx.llm = {
+      prepareCall: async () => {
+        throw new Error('model unavailable')
+      },
+    }
+    try {
+      apply(harness.ctx, { delayMs: 0 }, { playWav: player.playWav, notify: (title, body) => notifications.push({ title, body }) })
+      const onEvent = harness.listeners.get('session/event')[0]
+      const main = { id: 'main', header: { origin: 'main' } }
+      onEvent(main, { type: 'request/header', data: { header: { config: { provider: 'test-provider', model: 'test-model' } } } })
+      onEvent(main, { type: 'turn/start' })
+      onEvent(main, {
+        type: 'assistant/message',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: '第一句。第二句。' }] } },
+      })
+      onEvent(main, { type: 'turn/end', data: { reason: { kind: 'completed' } } })
+      await waitFor(() => speech.state.calls === 1)
+      assert.equal(speech.state.texts[0], DEFAULTS.completionText)
+      assert.equal(notifications[0].body, DEFAULTS.completionText)
+    } finally {
+      for (const cleanup of harness.cleanups) cleanup()
+    }
+  })
+})
+
 test('approval cue waits for delayMs and auto-resolved approvals stay silent', async () => {
   await withTempProfile(async () => {
     const speech = createFakeSpeech()
@@ -614,6 +837,32 @@ test('approval cue waits for delayMs and auto-resolved approvals stay silent', a
       })
       await waitFor(() => speech.state.calls === 1)
       assert.equal(speech.state.texts[0], DEFAULTS.approvalText)
+    } finally {
+      for (const cleanup of harness.cleanups) cleanup()
+    }
+  })
+})
+
+test('fixed approval cues are cached and reused', async () => {
+  await withTempProfile(async (dir) => {
+    const speech = createFakeSpeech()
+    const player = createPlayer()
+    const harness = createPluginHarness(speech.tts)
+    try {
+      apply(harness.ctx, { delayMs: 0, cacheEnabled: true }, { playWav: player.playWav })
+      const onApproval = harness.listeners.get('approval/request')[0]
+      const manualApproval = async () => {
+        await new Promise(resolve => setTimeout(resolve, 15))
+        return 'manual'
+      }
+      await onApproval({}, manualApproval)
+      await waitFor(() => player.played.length === 1)
+      assert.equal(speech.state.calls, 1)
+      assert.equal((await cacheStats(join(dir, 'voice-hints-cache'))).entries, 1)
+
+      await onApproval({}, manualApproval)
+      await waitFor(() => player.played.length === 2)
+      assert.equal(speech.state.calls, 1, 'second fixed approval cue should hit the cache')
     } finally {
       for (const cleanup of harness.cleanups) cleanup()
     }
