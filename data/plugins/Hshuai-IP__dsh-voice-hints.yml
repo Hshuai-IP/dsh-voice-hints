@@ -1,0 +1,6 @@
+url: https://github.com/Hshuai-IP/dsh-voice-hints
+name: Hshuai-IP/dsh-voice-hints
+category: voice
+description:
+  en: 'Adds spoken cues for questions, approvals, errors, and task completion, with volume control and optional completion-summary readout.'
+  zh: '在提问、授权、出错和任务完成时播放语音提示，支持音量调节，并可朗读任务完成摘要。'
